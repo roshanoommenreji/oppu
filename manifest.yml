@@ -1,4 +1,7 @@
 # Oppu: the sign-off layer for AI-driven development. Spike (G-spike): one MCP tool, `hello`.
+permissions:
+  scopes:
+    - storage:app
 modules:
   rovo:mcp:
     - key: oppu-mcp
@@ -28,7 +31,7 @@ modules:
     - key: hello
       handler: spike.hello
     - key: gate
-      handler: spike.gate
+      handler: adapters/gate.gate
 app:
   runtime:
     name: nodejs24.x

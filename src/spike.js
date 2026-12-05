@@ -6,12 +6,3 @@ export function hello(payload, context) {
   return { accountId };
 }
 
-// Spike web trigger: the Jira-side door the Bitbucket merge check knocks on.
-// For the spike it always says "not signed", so the PR must be blocked.
-export function gate() {
-  return {
-    statusCode: 200,
-    headers: { 'Content-Type': ['application/json'] },
-    body: JSON.stringify({ pass: false, reason: 'spike: no signature yet' }),
-  };
-}
