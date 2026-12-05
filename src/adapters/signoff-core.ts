@@ -1,0 +1,185 @@
+// Creating a signature: the logic behind the `request-signoff`, `sign` and `seed-demo` MCP tools.
+// Storage sits behind KeyValueStore so this runs in tests without Forge. Identities (caller,
+// signer) are passed in by the Forge wrapper from context.principal, never taken from input.
+//
+// KVS layout:
+//   passports      Passport[]          the agent registry
+//   policy         Policy              tier policy (DEFAULT_POLICY when absent)
+//   req:<hash>     SignoffRecord       one pending or completed sign-off per merge subject
+//   sig:<hash>     TokenRecord[]       live signatures the merge gate reads (see gate-core)
+//
+// Race (accepted for the hackathon): each tool does load-then-save without a KVS transaction.
+// Two humans signing the same tier-2 request in the same instant could overwrite each other's
+// entry in `prior`; the loser's call still returns ok, so they would see it pending and sign again.
+import { mergeSubjectHash, type MergeSubject } from '../core/hash';
+import { checkPassport } from '../core/passport';
+import { decideSignature } from '../core/signing';
+import { computeTier } from '../core/tier';
+import { issueToken } from '../core/token';
+import type { Env, Passport, Policy, Signer, Tier, TokenRecord } from '../core/types';
+import { isTokenRecord, signatureKey } from './gate-core';
+
+export interface KeyValueStore {
+  get<T>(key: string): Promise<T | undefined>;
+  set(key: string, value: unknown): Promise<void>;
+}
+
+export const PASSPORTS_KEY = 'passports';
+export const POLICY_KEY = 'policy';
+export const SIGNATURE_TTL_MS = 24 * 60 * 60 * 1000;
+export const PASSPORT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+export const DEFAULT_POLICY: Policy = {
+  baseTier: { requirements: 1, design: 1, plan: 0, build: 1, deploy: 2 },
+  prodRaises: true,
+  sensitiveDataTier: 2,
+  incidentRaises: true,
+  rejectionThreshold: 3,
+};
+
+export interface SignoffRecord {
+  subject: MergeSubject;
+  subjectHash: string;
+  agentName: string;
+  tier: Tier;
+  reasons: string[];
+  accountableId: string;
+  directorId: string;
+  prior: string[];
+  createdAt: number;
+  expiresAt: number;
+  tokenId: string | null;
+}
+
+export type Refusal = { ok: false; reason: string; message: string };
+const refuse = (reason: string, message: string): Refusal => ({ ok: false, reason, message });
+
+export const requestKey = (s: MergeSubject) => `req:${mergeSubjectHash(s)}`;
+
+function parseSubject(i: Record<string, unknown>): MergeSubject | null {
+  const { commit, repository, pullRequestId } = i;
+  const pr = typeof pullRequestId === 'string' ? Number(pullRequestId) : pullRequestId;
+  if (typeof commit !== 'string' || !/^[0-9a-f]{40}$/i.test(commit.trim())) return null;
+  if (typeof repository !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(repository.trim())) return null;
+  if (typeof pr !== 'number' || !Number.isInteger(pr) || pr < 1) return null;
+  return { headCommit: commit.trim().toLowerCase(), repository: repository.trim(), pullRequestId: pr };
+}
+const BAD_INPUT = refuse('bad-input',
+  'Oppu: give commit (full 40-character hash), repository (workspace/repo) and pullRequestId (a number).');
+const NO_ID = refuse('no-identity', 'Oppu: no signed-in Atlassian user on this call.');
+
+async function appendToken(store: KeyValueStore, s: MergeSubject, t: TokenRecord) {
+  const key = signatureKey(s);
+  const raw = await store.get<unknown>(key);
+  const list = Array.isArray(raw) ? raw.filter(isTokenRecord) : [];
+  await store.set(key, [...list, t]);
+}
+
+function mustSign(r: SignoffRecord) {
+  return r.tier === 2
+    ? { accountable: r.accountableId, secondHuman: true, notDirector: r.directorId }
+    : { accountable: r.accountableId, secondHuman: false };
+}
+function whoText(r: SignoffRecord): string {
+  return r.tier === 2
+    ? 'the accountable owner, plus a second human who is not the person directing the agent'
+    : 'the accountable owner';
+}
+
+export async function requestSignoff(
+  input: Record<string, unknown>, callerId: string | null, store: KeyValueStore, now: number,
+) {
+  if (!callerId) return NO_ID;
+  const subject = parseSubject(input);
+  if (!subject || typeof input.agent !== 'string' || !input.agent.trim()) return BAD_INPUT;
+
+  const passports = (await store.get<Passport[]>(PASSPORTS_KEY)) ?? [];
+  const pc = checkPassport(passports, { agentName: input.agent, connectedBy: callerId }, now);
+  if (!pc.ok) return refuse(pc.reason, pc.message);
+
+  const policy = (await store.get<Policy>(POLICY_KEY)) ?? DEFAULT_POLICY;
+  const env: Env = input.env === 'prod' || input.env === 'staging' ? input.env : 'dev';
+  const { tier, reasons } = computeTier(policy, {
+    step: 'build', env, sensitiveData: input.sensitiveData === true || input.sensitiveData === 'true',
+    openIncidents: 0, recentRejections: 0,
+  });
+  const hash = mergeSubjectHash(subject);
+  const key = requestKey(subject);
+
+  // A live pending request for the same subject keeps its signatures; asking again only re-reports it.
+  const existing = await store.get<SignoffRecord>(key);
+  if (existing && existing.tokenId === null && now < existing.expiresAt && existing.tier >= tier) {
+    return { ok: true as const, status: 'pending' as const, tier: existing.tier, reasons: existing.reasons,
+      mustSign: mustSign(existing), signedSoFar: existing.prior.length,
+      message: `Oppu: tier ${existing.tier}. Waiting for ${whoText(existing)} to call sign.` };
+  }
+
+  const rec: SignoffRecord = {
+    subject, subjectHash: hash, agentName: pc.passport.agentName, tier, reasons,
+    accountableId: pc.passport.ownerId, directorId: pc.passport.connectedBy, prior: [],
+    createdAt: now, expiresAt: now + SIGNATURE_TTL_MS, tokenId: null,
+  };
+  if (tier === 0) {
+    const t = issueToken({ subjectHash: hash, now, ttlMs: SIGNATURE_TTL_MS });
+    await appendToken(store, subject, t);
+    rec.tokenId = t.id;
+    await store.set(key, rec);
+    return { ok: true as const, status: 'signed' as const, tier, reasons, signedBy: 'rule' as const,
+      expiresAt: t.expiresAt, message: 'Oppu: tier 0, signed by rule. Valid once, for this commit, repository and PR.' };
+  }
+  await store.set(key, rec);
+  return { ok: true as const, status: 'pending' as const, tier, reasons, mustSign: mustSign(rec), signedSoFar: 0,
+    message: `Oppu: tier ${tier}. Waiting for ${whoText(rec)} to call sign.` };
+}
+
+export async function sign(
+  input: Record<string, unknown>, signer: Signer | null, store: KeyValueStore, now: number,
+) {
+  if (!signer || !signer.accountId) return NO_ID;
+  const subject = parseSubject(input);
+  if (!subject) return BAD_INPUT;
+  const key = requestKey(subject);
+  const rec = await store.get<SignoffRecord>(key);
+  if (!rec || now >= rec.expiresAt) {
+    return refuse('no-request', 'Oppu: no open sign-off request for this commit, repository and PR. The agent must call request-signoff first.');
+  }
+  if (rec.tokenId !== null) return refuse('already-complete', 'Oppu: this request is already fully signed.');
+
+  const d = decideSignature(
+    { tier: rec.tier, accountableId: rec.accountableId, directorId: rec.directorId, prior: rec.prior }, signer);
+  if (!d.ok) return refuse(d.reason, `Oppu: signature refused (${d.reason}).`);
+
+  rec.prior = [...rec.prior, signer.accountId];
+  if (!d.complete) {
+    await store.set(key, rec);
+    return { ok: true as const, status: 'pending' as const, tier: rec.tier, signedSoFar: rec.prior.length,
+      message: 'Oppu: signature recorded. One more human is needed (not the person directing the agent).' };
+  }
+  const t = issueToken({ subjectHash: rec.subjectHash, now, ttlMs: SIGNATURE_TTL_MS });
+  await appendToken(store, subject, t);
+  rec.tokenId = t.id;
+  await store.set(key, rec);
+  return { ok: true as const, status: 'signed' as const, tier: rec.tier, expiresAt: t.expiresAt,
+    message: 'Oppu: signed. Valid once, for this commit, repository and PR, until it expires.' };
+}
+
+// Demo seeding: registers a passport for `agent`, owned and connected by the caller, and
+// optionally sets the merge tier. Only works while the Forge variable OPPU_DEMO_SEED is "on".
+export async function seedDemo(
+  input: Record<string, unknown>, callerId: string | null, store: KeyValueStore, now: number, enabled: boolean,
+) {
+  if (!enabled) return refuse('disabled', 'Oppu: demo seeding is off (Forge variable OPPU_DEMO_SEED is not "on").');
+  if (!callerId) return NO_ID;
+  const agent = typeof input.agent === 'string' ? input.agent.trim() : '';
+  if (!agent) return refuse('bad-input', 'Oppu: give agent (the agent name).');
+  const list = ((await store.get<Passport[]>(PASSPORTS_KEY)) ?? [])
+    .filter(p => !(p.agentName.toLowerCase() === agent.toLowerCase() && p.connectedBy === callerId));
+  list.push({ agentName: agent, connectedBy: callerId, ownerId: callerId, expiresAt: now + PASSPORT_TTL_MS, revoked: false });
+  await store.set(PASSPORTS_KEY, list);
+  const mt = Number(input.mergeTier);
+  if (input.mergeTier !== undefined && input.mergeTier !== '' && [0, 1, 2].includes(mt)) {
+    const policy = (await store.get<Policy>(POLICY_KEY)) ?? DEFAULT_POLICY;
+    await store.set(POLICY_KEY, { ...policy, baseTier: { ...policy.baseTier, build: mt as Tier } });
+  }
+  return { ok: true as const, message: `Oppu: passport registered for ${agent}.` };
+}

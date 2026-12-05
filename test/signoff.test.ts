@@ -1,0 +1,154 @@
+import { describe, it, expect } from 'vitest';
+import {
+  requestSignoff, sign, seedDemo, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
+  type KeyValueStore,
+} from '../src/adapters/signoff-core';
+import { decide, signatureKey } from '../src/adapters/gate-core';
+import type { Passport, Policy, TokenRecord } from '../src/core/types';
+
+const HEAD = 'c'.repeat(40);
+const SUBJ = { commit: HEAD, repository: 'ws/repo', pullRequestId: 3 };
+const GATE_SUBJ = { headCommit: HEAD, repository: 'ws/repo', pullRequestId: 3 };
+const now = 1_000_000;
+const DAY = 86_400_000;
+
+const FDE = 'acct-fde';
+const LEAD = 'acct-lead';
+const OWNER = 'acct-owner';
+
+function mem(seed: Record<string, unknown> = {}): KeyValueStore & { data: Record<string, unknown> } {
+  const data: Record<string, unknown> = { ...seed };
+  return {
+    data,
+    get: async <T>(k: string) => data[k] as T | undefined,
+    set: async (k: string, v: unknown) => { data[k] = structuredClone(v); },
+  };
+}
+const passport = (o: Partial<Passport> = {}): Passport =>
+  ({ agentName: 'claude-code', connectedBy: FDE, ownerId: FDE, expiresAt: now + DAY, revoked: false, ...o });
+const policy = (build: 0 | 1 | 2): Policy => ({ ...DEFAULT_POLICY, baseTier: { ...DEFAULT_POLICY.baseTier, build } });
+const world = (build: 0 | 1 | 2, p: Passport = passport()) => mem({ [PASSPORTS_KEY]: [p], [POLICY_KEY]: policy(build) });
+const ask = (s: KeyValueStore, o: Record<string, unknown> = {}, caller: string | null = FDE) =>
+  requestSignoff({ ...SUBJ, agent: 'claude-code', ...o }, caller, s, now);
+const human = (id: string) => ({ accountId: id, isAgent: false });
+const gateBody = (trigger = 'on-code-pushed') => JSON.stringify({ ...GATE_SUBJ, trigger });
+const gateStore = (s: KeyValueStore & { data: Record<string, unknown> }) => ({
+  load: async (k: string) => (s.data[k] as TokenRecord[] | undefined) ?? [],
+  save: async (k: string, v: TokenRecord[]) => { s.data[k] = v; },
+});
+
+describe('request-signoff', () => {
+  it('refuses an unregistered agent', async () => {
+    const r = await ask(mem({ [POLICY_KEY]: policy(1) }));
+    expect(r).toMatchObject({ ok: false, reason: 'unregistered' });
+  });
+  it('refuses an expired passport', async () => {
+    const r = await ask(world(1, passport({ expiresAt: now })));
+    expect(r).toMatchObject({ ok: false, reason: 'expired' });
+  });
+  it('refuses a passport connected through another human', async () => {
+    const r = await ask(world(1), {}, LEAD);
+    expect(r).toMatchObject({ ok: false, reason: 'unregistered' });
+  });
+  it('refuses without a caller identity', async () => {
+    expect(await ask(world(1), {}, null)).toMatchObject({ ok: false, reason: 'no-identity' });
+  });
+  it('refuses a malformed subject', async () => {
+    expect(await ask(world(1), { commit: 'abc' })).toMatchObject({ ok: false, reason: 'bad-input' });
+  });
+  it('tier 0 signs by rule at once and the gate passes', async () => {
+    const s = world(0);
+    const r = await ask(s);
+    expect(r).toMatchObject({ ok: true, status: 'signed', tier: 0, signedBy: 'rule' });
+    expect((await decide(gateBody(), gateStore(s), now + 1)).pass).toBe(true);
+  });
+  it('tier 1 is pending and names the accountable human', async () => {
+    const s = world(1);
+    const r = await ask(s);
+    expect(r).toMatchObject({ ok: true, status: 'pending', tier: 1, mustSign: { accountable: FDE, secondHuman: false } });
+    expect((await decide(gateBody(), gateStore(s), now + 1)).pass).toBe(false);
+  });
+  it('sensitive data raises a merge to tier 2', async () => {
+    const r = await ask(world(1), { sensitiveData: true });
+    expect(r).toMatchObject({ ok: true, tier: 2, mustSign: { accountable: FDE, secondHuman: true, notDirector: FDE } });
+  });
+});
+
+describe('sign', () => {
+  it('refuses without a request', async () => {
+    expect(await sign(SUBJ, human(FDE), world(1), now)).toMatchObject({ ok: false, reason: 'no-request' });
+  });
+  it('an agent cannot sign tier 1', async () => {
+    const s = world(1); await ask(s);
+    expect(await sign(SUBJ, { accountId: FDE, isAgent: true }, s, now)).toMatchObject({ ok: false, reason: 'agents-cannot-sign' });
+  });
+  it('an agent cannot sign tier 2', async () => {
+    const s = world(2); await ask(s);
+    expect(await sign(SUBJ, { accountId: FDE, isAgent: true }, s, now)).toMatchObject({ ok: false, reason: 'agents-cannot-sign' });
+  });
+  it('refuses without identity', async () => {
+    const s = world(1); await ask(s);
+    expect(await sign(SUBJ, null, s, now)).toMatchObject({ ok: false, reason: 'no-identity' });
+  });
+  it('tier 1: the accountable human signs; token has expiry; gate passes then on-merge uses it up', async () => {
+    const s = world(1); await ask(s);
+    expect(await sign(SUBJ, human(LEAD), s, now)).toMatchObject({ ok: false, reason: 'not-accountable' });
+    const r = await sign(SUBJ, human(FDE), s, now);
+    expect(r).toMatchObject({ ok: true, status: 'signed' });
+    const toks = s.data[signatureKey(GATE_SUBJ)] as TokenRecord[];
+    expect(toks).toHaveLength(1);
+    expect(toks[0].expiresAt).toBeGreaterThan(now);
+    expect(toks[0].usedAt).toBeNull();
+    expect((await decide(gateBody('on-merge'), gateStore(s), now + 1)).pass).toBe(true);
+    expect((await decide(gateBody('on-merge'), gateStore(s), now + 2)).pass).toBe(false);
+  });
+  it('a signature does not carry to another PR', async () => {
+    const s = world(1); await ask(s); await sign(SUBJ, human(FDE), s, now);
+    const other = JSON.stringify({ ...GATE_SUBJ, pullRequestId: 4 });
+    expect((await decide(other, gateStore(s), now + 1)).pass).toBe(false);
+  });
+  it('tier 2: two distinct humans, the same one twice is refused', async () => {
+    const s = world(2); await ask(s);
+    expect(await sign(SUBJ, human(FDE), s, now)).toMatchObject({ ok: true, status: 'pending' });
+    expect(await sign(SUBJ, human(FDE), s, now)).toMatchObject({ ok: false, reason: 'already-signed' });
+    expect((await decide(gateBody(), gateStore(s), now + 1)).pass).toBe(false);
+    expect(await sign(SUBJ, human(LEAD), s, now)).toMatchObject({ ok: true, status: 'signed' });
+    expect((await decide(gateBody(), gateStore(s), now + 1)).pass).toBe(true);
+  });
+  it('tier 2: the director cannot be the second signer', async () => {
+    // FDE directs the agent (connectedBy), OWNER is accountable
+    const s = world(2, passport({ ownerId: OWNER })); await ask(s);
+    expect(await sign(SUBJ, human(OWNER), s, now)).toMatchObject({ ok: true, status: 'pending' });
+    expect(await sign(SUBJ, human(FDE), s, now)).toMatchObject({ ok: false, reason: 'director-cannot-second' });
+    expect(await sign(SUBJ, human(LEAD), s, now)).toMatchObject({ ok: true, status: 'signed' });
+  });
+  it('an expired request cannot be signed', async () => {
+    const s = world(1); await ask(s);
+    expect(await sign(SUBJ, human(FDE), s, now + 2 * DAY)).toMatchObject({ ok: false, reason: 'no-request' });
+  });
+  it('a completed request is not signed again', async () => {
+    const s = world(1); await ask(s); await sign(SUBJ, human(FDE), s, now);
+    expect(await sign(SUBJ, human(FDE), s, now)).toMatchObject({ ok: false, reason: 'already-complete' });
+    expect((s.data[signatureKey(GATE_SUBJ)] as TokenRecord[])).toHaveLength(1);
+  });
+  it('asking again keeps prior signatures on a pending request', async () => {
+    const s = world(2); await ask(s); await sign(SUBJ, human(FDE), s, now);
+    await ask(s);
+    const rec = s.data[requestKey(GATE_SUBJ)] as { prior: string[] };
+    expect(rec.prior).toEqual([FDE]);
+  });
+});
+
+describe('seedDemo', () => {
+  it('is off unless enabled', async () => {
+    expect(await seedDemo({ agent: 'claude-code' }, FDE, mem(), now, false)).toMatchObject({ ok: false, reason: 'disabled' });
+  });
+  it('registers a passport owned and connected by the caller, and a policy', async () => {
+    const s = mem();
+    expect(await seedDemo({ agent: 'claude-code', mergeTier: 0 }, FDE, s, now, true)).toMatchObject({ ok: true });
+    expect(await ask(s)).toMatchObject({ ok: true, tier: 0 });
+  });
+  it('needs a caller', async () => {
+    expect(await seedDemo({ agent: 'x' }, null, mem(), now, true)).toMatchObject({ ok: false, reason: 'no-identity' });
+  });
+});

@@ -1,4 +1,4 @@
-# Oppu: the sign-off layer for AI-driven development. Spike (G-spike): one MCP tool, `hello`.
+# Oppu: the sign-off layer for AI-driven development. MCP tools and the merge gate web trigger.
 permissions:
   scopes:
     - storage:app
@@ -8,6 +8,9 @@ modules:
       name: Oppu
       tools:
         - oppu-hello
+        - oppu-request-signoff
+        - oppu-sign
+        - oppu-seed-demo
   action:
     - key: oppu-hello
       name: Hello
@@ -22,6 +25,85 @@ modules:
           type: string
           required: false
           description: Optional text. It is ignored.
+    - key: oppu-request-signoff
+      name: Request sign-off
+      function: request-signoff
+      actionVerb: CREATE
+      description: >
+        Agent asks to merge one exact commit, repository and PR. Checks the passport, computes
+        the risk tier, says who must sign and why. Tier 0 is signed by rule at once.
+      inputs:
+        commit:
+          title: Commit
+          type: string
+          required: true
+          description: The full 40-character head commit hash of the pull request.
+        repository:
+          title: Repository
+          type: string
+          required: true
+          description: The Bitbucket repository full name, workspace/repo.
+        pullRequestId:
+          title: Pull request ID
+          type: number
+          required: true
+          description: The pull request number.
+        agent:
+          title: Agent
+          type: string
+          required: true
+          description: The agent's registered name, for example claude-code.
+        env:
+          title: Environment
+          type: string
+          required: false
+          description: dev, staging or prod. Defaults to dev.
+        sensitiveData:
+          title: Sensitive data
+          type: boolean
+          required: false
+          description: True if the change touches sensitive data. Raises the tier.
+    - key: oppu-sign
+      name: Sign
+      function: sign
+      actionVerb: CREATE
+      description: >
+        A human signs a pending sign-off for one exact commit, repository and pull request.
+        The signer is the signed-in Atlassian user. An agent must never call this on its own.
+      inputs:
+        commit:
+          title: Commit
+          type: string
+          required: true
+          description: The full 40-character head commit hash of the pull request.
+        repository:
+          title: Repository
+          type: string
+          required: true
+          description: The Bitbucket repository full name, workspace/repo.
+        pullRequestId:
+          title: Pull request ID
+          type: number
+          required: true
+          description: The pull request number.
+    - key: oppu-seed-demo
+      name: Seed demo passport
+      function: seed-demo
+      actionVerb: CREATE
+      description: >
+        Demo setup only, off unless the app variable OPPU_DEMO_SEED is on. Registers an agent
+        passport owned by the signed-in user and optionally sets the merge tier (0, 1 or 2).
+      inputs:
+        agent:
+          title: Agent
+          type: string
+          required: true
+          description: The agent name to register, for example claude-code.
+        mergeTier:
+          title: Merge tier
+          type: number
+          required: false
+          description: Optional base tier for merges, 0, 1 or 2.
   webtrigger:
     - key: oppu-gate
       function: gate
@@ -32,6 +114,12 @@ modules:
       handler: spike.hello
     - key: gate
       handler: adapters/gate.gate
+    - key: request-signoff
+      handler: adapters/signoff.requestSignoffTool
+    - key: sign
+      handler: adapters/signoff.signTool
+    - key: seed-demo
+      handler: adapters/signoff.seedDemoTool
 app:
   runtime:
     name: nodejs24.x
