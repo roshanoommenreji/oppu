@@ -1,0 +1,27 @@
+# oppu-bitbucket: the second Oppu app. Bitbucket scopes can't share an app with a Jira install,
+# so the merge check lives here and asks the Jira-side app's web trigger.
+permissions:
+  scopes:
+    - read:pullrequest:bitbucket
+  external:
+    fetch:
+      backend:
+        - address: "*.atlassian-dev.net"
+modules:
+  bitbucket:mergeCheck:
+    - key: oppu-signed
+      function: main
+      name: Oppu signature
+      description: Blocks the merge until Oppu has a valid signature for the head commit.
+      triggers:
+        - on-code-pushed
+        - on-merge
+  function:
+    - key: main
+      handler: index.run
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/149ff2e6-b8e0-4680-9451-f423f3b50f48
