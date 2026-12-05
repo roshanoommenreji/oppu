@@ -15,7 +15,8 @@ check lets only that signed commit through, once.
 4. **Set up the demo (as a Jira site admin):** in Jira, go to Apps → **Oppu sign-off**. Under
    **Demo setup (Jira admins)**, keep agent `claude-code`, enter your Bitbucket repository as
    `workspace/repo`, pick merge tier 1, and click **Set up demo**. This registers the agent's
-   passport to you and sets that repository to dev, not sensitive.
+   passport to you and sets that repository to dev, not sensitive. The merge tier you pick applies
+   to every repository on the site, not only this one.
 5. **Bitbucket:** install `oppu-bitbucket`, enable custom merge checks for the workspace, and add
    **Oppu signature** to your repository for all branches.
 6. **Use it:**
