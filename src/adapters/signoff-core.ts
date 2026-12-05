@@ -240,18 +240,41 @@ export async function seedDemo(
   input: Record<string, unknown>, callerId: string | null, store: KeyValueStore, now: number, enabled: boolean,
 ) {
   if (!enabled) return refuse('disabled', 'Oppu: demo seeding is off (Forge variable OPPU_DEMO_SEED is not "on").');
+  return setupDemo({ ...input, repository: DEMO_REPOSITORY }, callerId, store, now);
+}
+
+// Demo setup from the Jira sign-off page. Only Jira site admins; `isAdmin` is checked
+// server-side by the resolver (sign-page.ts), never taken from the page.
+export async function adminSetupDemo(
+  input: Record<string, unknown>, callerId: string | null, isAdmin: boolean, store: KeyValueStore, now: number,
+) {
+  if (!callerId) return NO_ID;
+  if (!isAdmin) return refuse('not-admin', 'Oppu: only Jira site admins can set up the demo.');
+  return setupDemo(input, callerId, store, now);
+}
+
+const REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+
+// Registers a passport for `agent` owned and directed by the caller, sets `repository` to dev,
+// not sensitive, and optionally the merge tier. Validates everything before writing anything.
+async function setupDemo(input: Record<string, unknown>, callerId: string | null, store: KeyValueStore, now: number) {
   if (!callerId) return NO_ID;
   const agent = typeof input.agent === 'string' ? input.agent.trim() : '';
   if (!agent) return refuse('bad-input', 'Oppu: give agent (the agent name).');
+  const repository = typeof input.repository === 'string' ? input.repository.trim() : '';
+  if (!REPO_RE.test(repository)) return refuse('bad-input', 'Oppu: give repository as workspace/repo.');
+  const hasTier = input.mergeTier !== undefined && input.mergeTier !== '' && input.mergeTier !== null;
+  const mt = Number(input.mergeTier);
+  if (hasTier && ![0, 1, 2].includes(mt)) return refuse('bad-input', 'Oppu: merge tier must be 0, 1 or 2.');
   const list = ((await store.get<Passport[]>(PASSPORTS_KEY)) ?? [])
     .filter(p => !(p.agentName.toLowerCase() === agent.toLowerCase() && p.connectedBy === callerId));
   list.push({ agentName: agent, connectedBy: callerId, ownerId: callerId, expiresAt: now + PASSPORT_TTL_MS, revoked: false });
   await store.set(PASSPORTS_KEY, list);
-  const mt = Number(input.mergeTier);
-  if (input.mergeTier !== undefined && input.mergeTier !== '' && [0, 1, 2].includes(mt)) {
+  if (hasTier) {
     const policy = (await store.get<Policy>(POLICY_KEY)) ?? DEFAULT_POLICY;
     await store.set(POLICY_KEY, { ...policy, baseTier: { ...policy.baseTier, build: mt as Tier } });
   }
-  await store.set(repoPolicyKey(DEMO_REPOSITORY), DEFAULT_REPO_POLICY);
-  return { ok: true as const, message: `Oppu: passport registered for ${agent}; ${DEMO_REPOSITORY} policy is dev, not sensitive.` };
+  await store.set(repoPolicyKey(repository), DEFAULT_REPO_POLICY);
+  return { ok: true as const,
+    message: `Oppu: passport registered for ${agent}; ${repository} policy is dev, not sensitive${hasTier ? `; merge tier ${mt}` : ''}.` };
 }

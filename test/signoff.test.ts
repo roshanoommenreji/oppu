@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  requestSignoff, sign, seedDemo, listSignable, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
+  requestSignoff, sign, seedDemo, adminSetupDemo, listSignable, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
   repoPolicyKey, DEMO_REPOSITORY, type KeyValueStore, type RequestRow,
 } from '../src/adapters/signoff-core';
 import { decide, signatureKey } from '../src/adapters/gate-core';
@@ -246,6 +246,46 @@ describe('seedDemo', () => {
   });
   it('needs a caller', async () => {
     expect(await seedDemo({ agent: 'x' }, null, mem(), now, true)).toMatchObject({ ok: false, reason: 'no-identity' });
+  });
+});
+
+describe('adminSetupDemo (Jira page)', () => {
+  it('refuses a caller who is not a Jira admin and writes nothing', async () => {
+    const s = mem();
+    expect(await adminSetupDemo({ agent: 'claude-code', repository: 'ws/repo', mergeTier: 1 }, FDE, false, s, now))
+      .toMatchObject({ ok: false, reason: 'not-admin' });
+    expect(Object.keys(s.data)).toHaveLength(0);
+  });
+  it('lets an admin register the passport and a custom repository policy', async () => {
+    const s = mem();
+    expect(await adminSetupDemo({ agent: 'claude-code', repository: 'Judge-WS/My-Repo', mergeTier: 0 }, FDE, true, s, now))
+      .toMatchObject({ ok: true });
+    expect(s.data[repoPolicyKey('judge-ws/my-repo')]).toEqual({ env: 'dev', sensitiveData: false });
+    expect(s.data[repoPolicyKey(DEMO_REPOSITORY)]).toBeUndefined();
+    const r = await requestSignoff({ commit: HEAD, repository: 'Judge-WS/My-Repo', pullRequestId: 1, agent: 'claude-code' }, FDE, s, now);
+    expect(r).toMatchObject({ ok: true, tier: 0 });
+  });
+  it('refuses a repository that is not owner/repo', async () => {
+    for (const repository of ['', 'norepo', 'a/b/c', 'a /b', '/b', 'a/']) {
+      const s = mem();
+      expect(await adminSetupDemo({ agent: 'claude-code', repository, mergeTier: 1 }, FDE, true, s, now))
+        .toMatchObject({ ok: false, reason: 'bad-input' });
+      expect(Object.keys(s.data)).toHaveLength(0);
+    }
+  });
+  it('refuses a bad merge tier', async () => {
+    expect(await adminSetupDemo({ agent: 'claude-code', repository: 'ws/repo', mergeTier: 5 }, FDE, true, mem(), now))
+      .toMatchObject({ ok: false, reason: 'bad-input' });
+  });
+  it('needs a caller', async () => {
+    expect(await adminSetupDemo({ agent: 'x', repository: 'ws/repo' }, null, true, mem(), now))
+      .toMatchObject({ ok: false, reason: 'no-identity' });
+  });
+  it('leaves the MCP seed gated by OPPU_DEMO_SEED', async () => {
+    const s = mem();
+    expect(await seedDemo({ agent: 'claude-code', repository: 'ws/repo' }, FDE, s, now, false))
+      .toMatchObject({ ok: false, reason: 'disabled' });
+    expect(Object.keys(s.data)).toHaveLength(0);
   });
 });
 

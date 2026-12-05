@@ -2,6 +2,7 @@
 permissions:
   scopes:
     - storage:app
+    - read:jira-user
 modules:
   rovo:mcp:
     - key: oppu-mcp
