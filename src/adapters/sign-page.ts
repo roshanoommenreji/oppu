@@ -2,7 +2,8 @@
 // viewing the page: req.context.accountId, set by the platform. Nothing in the payload names the
 // signer. The tier, passport, two-person and not-the-director rules are signoff-core's.
 import Resolver from '@forge/resolver';
-import { listSignable, sign } from './signoff-core';
+import api, { route } from '@forge/api';
+import { adminSetupDemo, listSignable, sign } from './signoff-core';
 import { keyValueStore as store } from './kvs-store';
 
 const resolver = new Resolver();
@@ -18,6 +19,33 @@ resolver.define('sign', async ({ payload, context }) => {
   const p = (payload ?? {}) as Record<string, unknown>;
   const subject = { commit: p.commit, repository: p.repository, pullRequestId: p.pullRequestId };
   return sign(subject, id ? { accountId: id, isAgent: false } : null, store, Date.now()).catch(failSafe);
+});
+
+// Jira site admin = the global ADMINISTER permission, asked of Jira as the viewing user.
+// Any failure counts as not admin.
+async function isJiraAdmin(): Promise<boolean> {
+  try {
+    const r = await api.asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`);
+    if (!r.ok) { console.error('oppu isAdmin: Jira answered', r.status); return false; }
+    const body = (await r.json()) as { permissions?: { ADMINISTER?: { havePermission?: boolean } } };
+    return body.permissions?.ADMINISTER?.havePermission === true;
+  } catch (e) {
+    // Forge turns this error into the user's one-time "Allow access" prompt, so let it through.
+    if (/NEEDS_AUTHENTICATION_ERR/.test(`${(e as Error)?.name ?? ''} ${(e as Error)?.message ?? ''} ${(e as { code?: string })?.code ?? ''}`)) throw e;
+    console.error('oppu isAdmin failed:', e instanceof Error ? `${e.name}: ${e.message}` : String(e));
+    return false;
+  }
+}
+
+resolver.define('isAdmin', async () => isJiraAdmin());
+
+resolver.define('setupDemo', async ({ payload, context }) => {
+  const id = typeof context?.accountId === 'string' ? context.accountId : '';
+  const p = (payload ?? {}) as Record<string, unknown>;
+  const input = { agent: p.agent, repository: p.repository, mergeTier: p.mergeTier };
+  const admin = id ? await isJiraAdmin() : false;
+  return adminSetupDemo(input, id || null, admin, store, Date.now())
+    .catch(() => ({ ok: false, reason: 'error', message: 'Oppu: internal error, demo setup did not finish.' }));
 });
 
 export const handler = resolver.getDefinitions();
