@@ -10,10 +10,13 @@
 //   repoPolicy:<repo lowercased>  RepoPolicy  env and sensitiveData per repository (DEFAULT_REPO_POLICY)
 //   req:<hash>     SignoffRecord       one pending or completed sign-off per merge subject
 //   sig:<hash>     TokenRecord[]       live signatures the merge gate reads (see gate-core)
+//   oppu-request entity row <hash>   RequestRow   who has signed, versioned (see kvs-store)
 //
-// Race (accepted for the hackathon): each tool does load-then-save without a KVS transaction.
-// Two humans signing the same tier-2 request in the same instant could overwrite each other's
-// entry in `prior`; the loser's call still returns ok, so they would see it pending and sign again.
+// Atomic signing. The signer list's source of truth is the `oppu-request` entity row, because
+// KVS transactions only take custom-entity operations. Each sign is a compare-and-set on that
+// row (condition: version == the version read). A lost race re-reads and retries (bounded), so a
+// concurrent second signer is counted, not lost; only the signer whose set moves the row to done
+// issues the token. The `req:` record's `prior` is a mirror for the sign-off page and re-reports.
 import { mergeSubjectHash, type MergeSubject } from '../core/hash';
 import { checkPassport } from '../core/passport';
 import { decideSignature } from '../core/signing';
@@ -28,7 +31,14 @@ export interface KeyValueStore {
   list<T>(prefix: string): Promise<{ key: string; value: T }[]>;
   // Creates the unused-token row the gate's atomic consume checks (see kvs-store).
   openToken(id: string, subjectHash: string): Promise<void>;
+  // The versioned signer row for one request (keyed by subject hash).
+  readRequestRow(subjectHash: string): Promise<RequestRow | undefined>;
+  putRequestRow(subjectHash: string, row: RequestRow): Promise<void>;
+  // Writes `row` only if the stored version still equals `expectedVersion`; false on a lost race.
+  casRequestRow(subjectHash: string, expectedVersion: number, row: RequestRow): Promise<boolean>;
 }
+export interface RequestRow { version: number; prior: string[]; done: boolean }
+export const SIGN_ATTEMPTS = 3;
 
 // Risk inputs belong to the repository, set by its admins, never sent by the agent.
 export interface RepoPolicy { env: Env; sensitiveData: boolean }
@@ -133,6 +143,9 @@ export async function requestSignoff(
   // A live pending request for the same subject keeps its signatures; asking again only re-reports it.
   const existing = await store.get<SignoffRecord>(key);
   if (existing && existing.tokenId === null && now < existing.expiresAt && existing.tier >= tier) {
+    if (!(await store.readRequestRow(hash))) {
+      await store.putRequestRow(hash, { version: 0, prior: existing.prior, done: false });
+    }
     return { ok: true as const, status: 'pending' as const, tier: existing.tier, reasons: existing.reasons,
       mustSign: mustSign(existing), signedSoFar: existing.prior.length,
       message: `Oppu: tier ${existing.tier}. Waiting for ${whoText(existing)} to sign on the Oppu sign-off page in Jira.` };
@@ -143,6 +156,9 @@ export async function requestSignoff(
     accountableId: pc.passport.ownerId, directorId: pc.passport.connectedBy, prior: [],
     createdAt: now, expiresAt: now + SIGNATURE_TTL_MS, tokenId: null,
   };
+  // A fresh row; the version moves past any old row so a stale compare-and-set cannot land on it.
+  const old = await store.readRequestRow(hash);
+  await store.putRequestRow(hash, { version: (old?.version ?? 0) + 1, prior: [], done: tier === 0 });
   if (tier === 0) {
     const t = issueToken({ subjectHash: hash, now, ttlMs: SIGNATURE_TTL_MS });
     await appendToken(store, subject, t);
@@ -169,22 +185,34 @@ export async function sign(
   }
   if (rec.tokenId !== null) return refuse('already-complete', 'Oppu: this request is already fully signed.');
 
-  const d = decideSignature(
-    { tier: rec.tier, accountableId: rec.accountableId, directorId: rec.directorId, prior: rec.prior }, signer);
-  if (!d.ok) return refuse(d.reason, `Oppu: signature refused (${d.reason}).`);
+  for (let attempt = 0; attempt < SIGN_ATTEMPTS; attempt++) {
+    const row = await store.readRequestRow(rec.subjectHash);
+    if (!row) {
+      return refuse('no-request', 'Oppu: no open sign-off request for this commit, repository and PR. The agent must call request-signoff first.');
+    }
+    if (row.done) return refuse('already-complete', 'Oppu: this request is already fully signed.');
+    const d = decideSignature(
+      { tier: rec.tier, accountableId: rec.accountableId, directorId: rec.directorId, prior: row.prior }, signer);
+    if (!d.ok) return refuse(d.reason, `Oppu: signature refused (${d.reason}).`);
 
-  rec.prior = [...rec.prior, signer.accountId];
-  if (!d.complete) {
+    const next: RequestRow = { version: row.version + 1, prior: [...row.prior, signer.accountId], done: d.complete };
+    if (!(await store.casRequestRow(rec.subjectHash, row.version, next))) continue; // lost the race: re-read
+    rec.prior = next.prior;
+    if (!d.complete) {
+      // Mirror only if no later signature has landed; a later signer writes the newer list.
+      const cur = await store.readRequestRow(rec.subjectHash);
+      if (!cur || cur.version === next.version) await store.set(key, rec);
+      return { ok: true as const, status: 'pending' as const, tier: rec.tier, signedSoFar: rec.prior.length,
+        message: 'Oppu: signature recorded. One more human is needed (not the person directing the agent).' };
+    }
+    const t = issueToken({ subjectHash: rec.subjectHash, now, ttlMs: SIGNATURE_TTL_MS });
+    await appendToken(store, subject, t);
+    rec.tokenId = t.id;
     await store.set(key, rec);
-    return { ok: true as const, status: 'pending' as const, tier: rec.tier, signedSoFar: rec.prior.length,
-      message: 'Oppu: signature recorded. One more human is needed (not the person directing the agent).' };
+    return { ok: true as const, status: 'signed' as const, tier: rec.tier, expiresAt: t.expiresAt,
+      message: 'Oppu: signed. Valid once, for this commit, repository and PR, until it expires.' };
   }
-  const t = issueToken({ subjectHash: rec.subjectHash, now, ttlMs: SIGNATURE_TTL_MS });
-  await appendToken(store, subject, t);
-  rec.tokenId = t.id;
-  await store.set(key, rec);
-  return { ok: true as const, status: 'signed' as const, tier: rec.tier, expiresAt: t.expiresAt,
-    message: 'Oppu: signed. Valid once, for this commit, repository and PR, until it expires.' };
+  return refuse('busy', 'Oppu: others were signing this request at the same moment; nothing was signed. Try again.');
 }
 
 // What the Jira sign-off page shows `accountId`: open, unexpired requests this human may sign now.

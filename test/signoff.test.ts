@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   requestSignoff, sign, seedDemo, listSignable, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
-  repoPolicyKey, DEMO_REPOSITORY, type KeyValueStore,
+  repoPolicyKey, DEMO_REPOSITORY, type KeyValueStore, type RequestRow,
 } from '../src/adapters/signoff-core';
 import { decide, signatureKey } from '../src/adapters/gate-core';
 import type { Passport, Policy, TokenRecord } from '../src/core/types';
@@ -19,8 +19,18 @@ const OWNER = 'acct-owner';
 function mem(seed: Record<string, unknown> = {}): KeyValueStore & { data: Record<string, unknown>; opened: string[] } {
   const data: Record<string, unknown> = { ...seed };
   const opened: string[] = [];
+  const rows: Record<string, RequestRow> = {};
+  // Yield between read and write so concurrent signs interleave like real network calls.
+  const tick = () => new Promise(r => setTimeout(r, 0));
   return {
     data, opened,
+    readRequestRow: async (h: string) => { await tick(); return rows[h] ? structuredClone(rows[h]) : undefined; },
+    putRequestRow: async (h: string, row: RequestRow) => { rows[h] = structuredClone(row); },
+    casRequestRow: async (h: string, expected: number, row: RequestRow) => {
+      await tick();
+      if (!rows[h] || rows[h].version !== expected) return false;
+      rows[h] = structuredClone(row); return true;
+    },
     get: async <T>(k: string) => structuredClone(data[k]) as T | undefined,
     set: async (k: string, v: unknown) => { data[k] = structuredClone(v); },
     list: async <T>(prefix: string) =>
@@ -160,6 +170,25 @@ describe('sign', () => {
     const s = world(1); await ask(s); await sign(SUBJ, human(FDE), s, now);
     expect(await sign(SUBJ, human(FDE), s, now)).toMatchObject({ ok: false, reason: 'already-complete' });
     expect((s.data[signatureKey(GATE_SUBJ)] as TokenRecord[])).toHaveLength(1);
+  });
+  it('tier 2: two humans signing at the same instant are both counted and one token is issued', async () => {
+    const s = world(2); await ask(s);
+    const [a, b] = await Promise.all([sign(SUBJ, human(FDE), s, now), sign(SUBJ, human(LEAD), s, now)]);
+    expect([a, b].every(r => r.ok)).toBe(true);
+    expect([a, b].filter(r => r.ok && r.status === 'signed')).toHaveLength(1);
+    expect(s.opened).toHaveLength(1);
+    expect((s.data[signatureKey(GATE_SUBJ)] as TokenRecord[])).toHaveLength(1);
+    const rec = s.data[requestKey(GATE_SUBJ)] as { prior: string[]; tokenId: string | null };
+    expect([...rec.prior].sort()).toEqual([FDE, LEAD].sort());
+    expect(rec.tokenId).not.toBeNull();
+  });
+  it('tier 2: the same human signing twice at once counts once', async () => {
+    const s = world(2); await ask(s);
+    const rs = await Promise.all([sign(SUBJ, human(FDE), s, now), sign(SUBJ, human(FDE), s, now)]);
+    expect(rs.filter(r => r.ok)).toHaveLength(1);
+    expect(rs.find(r => !r.ok)).toMatchObject({ reason: 'already-signed' });
+    expect(s.opened).toHaveLength(0);
+    expect((s.data[requestKey(GATE_SUBJ)] as { prior: string[] }).prior).toEqual([FDE]);
   });
   it('asking again keeps prior signatures on a pending request', async () => {
     const s = world(2); await ask(s); await sign(SUBJ, human(FDE), s, now);
