@@ -109,6 +109,16 @@ app:
             type: integer
         indexes:
           - subjectHash
+      - name: oppu-request
+        attributes:
+          version:
+            type: integer
+          prior:
+            type: string
+          done:
+            type: integer
+        indexes:
+          - version
   runtime:
     name: nodejs24.x
     memoryMB: 256
