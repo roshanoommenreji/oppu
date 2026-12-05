@@ -46,7 +46,7 @@ export const run = async (event) => {
       headers: { 'Content-Type': 'application/json' },
       // trigger tells the gate whether this is the real merge (on-merge: the signature is used up)
       // or a pre-merge check (on-code-pushed: read only).
-      body: JSON.stringify({ headCommit, repository, pullRequestId: prId, trigger: event?.trigger ?? null }),
+      body: JSON.stringify({ headCommit, repository, pullRequestId: prId, trigger: triggerOf(event) }),
     });
     const answer = await res.json();
     return answer?.pass === true
@@ -57,3 +57,11 @@ export const run = async (event) => {
     return wait('could not reach the gate, so the merge waits');
   }
 };
+
+// Bitbucket sends trigger as an object ({ type }). Its docs' on-merge example still says
+// "on-code-pushed" but adds mergeProperties, which only on-merge checks carry, so either counts.
+function triggerOf(event) {
+  if (event?.mergeProperties) return 'on-merge';
+  const t = event?.trigger;
+  return typeof t === 'string' ? t : (typeof t?.type === 'string' ? t.type : null);
+}

@@ -11,6 +11,7 @@ import type { KeyValueStore } from './signoff-core';
 import type { TokenRecord } from '../core/types';
 
 export const TOKEN_ENTITY = 'oppu-token';
+// usedAt is epoch SECONDS: the entity attribute is a 32-bit integer, and Date.now() ms overflows it.
 interface TokenRow { subjectHash: string; usedAt: number }
 
 export const signatureStore: SignatureStore = {
@@ -21,10 +22,13 @@ export const signatureStore: SignatureStore = {
     const unused = new Filter<TokenRow>().and('usedAt', FilterConditions.equalTo(0));
     const hash = records.find(t => t.id === tokenId)?.subjectHash ?? '';
     try {
+      // transact() only takes custom-entity operations, so the entity row alone is the atomic
+      // single-use switch. The signature list is updated after; if that write fails, the row
+      // already says used, so a second merge still loses (fail closed).
       await kvs.transact()
-        .set<TokenRow>(tokenId, { subjectHash: hash, usedAt }, { entityName: TOKEN_ENTITY, conditions: unused })
-        .set(key, records)
+        .set<TokenRow>(tokenId, { subjectHash: hash, usedAt: Math.max(1, Math.floor(usedAt / 1000)) }, { entityName: TOKEN_ENTITY, conditions: unused })
         .execute();
+      await kvs.set(key, records);
       return true;
     } catch (e) {
       // A failed condition is the lost race; anything else is a store failure (the caller waits either way).

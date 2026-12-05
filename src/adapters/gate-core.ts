@@ -65,7 +65,8 @@ export async function decide(body: string | undefined, store: SignatureStore, no
   let won: boolean;
   try {
     won = await store.consume(key, tokens.map(t => (t.id === used.token.id ? used.token : t)), used.token.id, now);
-  } catch {
+  } catch (e) {
+    console.error('oppu gate consume failed:', e instanceof Error ? `${e.name}: ${e.message}` : String(e));
     return { pass: false, reason: 'Oppu: could not record the signature as used, so the merge waits' };
   }
   if (!won) return { pass: false, reason: 'Oppu: signature already used by another merge, so the merge waits' };
