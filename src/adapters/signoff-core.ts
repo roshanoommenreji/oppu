@@ -34,7 +34,9 @@ export interface KeyValueStore {
 export interface RepoPolicy { env: Env; sensitiveData: boolean }
 export const DEFAULT_REPO_POLICY: RepoPolicy = { env: 'dev', sensitiveData: false };
 export const DEMO_REPOSITORY = 'oppu-demo/oppu-demo';
-export const repoPolicyKey = (repository: string) => `repoPolicy:${repository.trim().toLowerCase()}`;
+// KVS keys allow only [a-zA-Z0-9:._ -#], so the "/" in owner/repo becomes ":".
+export const repoPolicyKey = (repository: string) =>
+  `repoPolicy:${repository.trim().toLowerCase().split('/').join(':')}`;
 
 async function repoPolicyOf(store: KeyValueStore, repository: string): Promise<RepoPolicy> {
   const p = await store.get<Partial<RepoPolicy>>(repoPolicyKey(repository));

@@ -219,3 +219,12 @@ describe('seedDemo', () => {
     expect(await seedDemo({ agent: 'x' }, null, mem(), now, true)).toMatchObject({ ok: false, reason: 'no-identity' });
   });
 });
+
+describe('repoPolicyKey', () => {
+  it('produces a key Forge KVS accepts (no "/")', async () => {
+    const { repoPolicyKey } = await import('../src/adapters/signoff-core');
+    const key = repoPolicyKey('Oppu-Demo/oppu-demo');
+    expect(key).toBe('repoPolicy:oppu-demo:oppu-demo');
+    expect(key).toMatch(/^(?!\s+$)[a-zA-Z0-9:._\s\-#]+$/);
+  });
+});

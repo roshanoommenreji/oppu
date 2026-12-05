@@ -16,7 +16,7 @@ const inputs = (payload: Record<string, unknown> | undefined) => {
   const { context: _ignored, ...rest } = payload ?? {};
   return rest;
 };
-const failSafe = () => ({ ok: false, reason: 'error', message: 'Oppu: internal error, nothing was signed.' });
+const failSafe = (e: unknown) => { console.error('oppu tool failed:', e instanceof Error ? `${e.name}: ${e.message}` : String(e)); return ({ ok: false, reason: 'error', message: 'Oppu: internal error, nothing was signed.' }); };
 
 export async function requestSignoffTool(payload: Record<string, unknown> | undefined, context: Ctx) {
   return requestSignoff(inputs(payload), callerOf(payload, context), store, Date.now()).catch(failSafe);
