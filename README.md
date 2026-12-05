@@ -4,6 +4,8 @@ The sign-off layer for AI-driven development. An agent asks to merge one exact c
 Oppu sets the risk tier from repository policy, a human signs in Jira, and a Bitbucket merge
 check lets only that signed commit through, once.
 
+How it works, in detail: [docs/how-it-works.md](docs/how-it-works.md).
+
 ## Try it
 
 1. **Install the Jira app** on your Jira Cloud site.
