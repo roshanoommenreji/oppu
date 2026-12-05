@@ -19,9 +19,16 @@ modules:
           type: string
           required: false
           description: Optional text. It is ignored.
+  webtrigger:
+    - key: oppu-gate
+      function: gate
+      response:
+        type: dynamic
   function:
     - key: hello
       handler: spike.hello
+    - key: gate
+      handler: spike.gate
 app:
   runtime:
     name: nodejs24.x
