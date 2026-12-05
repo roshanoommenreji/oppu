@@ -1,10 +1,13 @@
-// Creating a signature: the logic behind the `request-signoff`, `sign` and `seed-demo` MCP tools.
+// Creating a signature: the logic behind the `request-signoff` and `seed-demo` MCP tools and the
+// human-only Jira sign-off page (`listSignable`, `sign`). `sign` is not an MCP tool: every MCP
+// call arrives as the signed-in human, so an agent could sign as its director.
 // Storage sits behind KeyValueStore so this runs in tests without Forge. Identities (caller,
 // signer) are passed in by the Forge wrapper from context.principal, never taken from input.
 //
 // KVS layout:
 //   passports      Passport[]          the agent registry
 //   policy         Policy              tier policy (DEFAULT_POLICY when absent)
+//   repoPolicy:<repo lowercased>  RepoPolicy  env and sensitiveData per repository (DEFAULT_REPO_POLICY)
 //   req:<hash>     SignoffRecord       one pending or completed sign-off per merge subject
 //   sig:<hash>     TokenRecord[]       live signatures the merge gate reads (see gate-core)
 //
@@ -22,6 +25,21 @@ import { isTokenRecord, signatureKey } from './gate-core';
 export interface KeyValueStore {
   get<T>(key: string): Promise<T | undefined>;
   set(key: string, value: unknown): Promise<void>;
+  list<T>(prefix: string): Promise<{ key: string; value: T }[]>;
+  // Creates the unused-token row the gate's atomic consume checks (see kvs-store).
+  openToken(id: string, subjectHash: string): Promise<void>;
+}
+
+// Risk inputs belong to the repository, set by its admins, never sent by the agent.
+export interface RepoPolicy { env: Env; sensitiveData: boolean }
+export const DEFAULT_REPO_POLICY: RepoPolicy = { env: 'dev', sensitiveData: false };
+export const DEMO_REPOSITORY = 'oppu-demo/oppu-demo';
+export const repoPolicyKey = (repository: string) => `repoPolicy:${repository.trim().toLowerCase()}`;
+
+async function repoPolicyOf(store: KeyValueStore, repository: string): Promise<RepoPolicy> {
+  const p = await store.get<Partial<RepoPolicy>>(repoPolicyKey(repository));
+  const env: Env = p?.env === 'prod' || p?.env === 'staging' ? p.env : 'dev';
+  return { env, sensitiveData: p?.sensitiveData === true };
 }
 
 export const PASSPORTS_KEY = 'passports';
@@ -72,6 +90,7 @@ async function appendToken(store: KeyValueStore, s: MergeSubject, t: TokenRecord
   const key = signatureKey(s);
   const raw = await store.get<unknown>(key);
   const list = Array.isArray(raw) ? raw.filter(isTokenRecord) : [];
+  await store.openToken(t.id, t.subjectHash);
   await store.set(key, [...list, t]);
 }
 
@@ -92,16 +111,19 @@ export async function requestSignoff(
   if (!callerId) return NO_ID;
   const subject = parseSubject(input);
   if (!subject || typeof input.agent !== 'string' || !input.agent.trim()) return BAD_INPUT;
+  if (input.env !== undefined || input.sensitiveData !== undefined) {
+    return refuse('policy-owned',
+      'Oppu: env and sensitiveData come from the repository policy, not the agent. Send only commit, repository, pullRequestId and agent.');
+  }
 
   const passports = (await store.get<Passport[]>(PASSPORTS_KEY)) ?? [];
   const pc = checkPassport(passports, { agentName: input.agent, connectedBy: callerId }, now);
   if (!pc.ok) return refuse(pc.reason, pc.message);
 
   const policy = (await store.get<Policy>(POLICY_KEY)) ?? DEFAULT_POLICY;
-  const env: Env = input.env === 'prod' || input.env === 'staging' ? input.env : 'dev';
+  const rp = await repoPolicyOf(store, subject.repository);
   const { tier, reasons } = computeTier(policy, {
-    step: 'build', env, sensitiveData: input.sensitiveData === true || input.sensitiveData === 'true',
-    openIncidents: 0, recentRejections: 0,
+    step: 'build', env: rp.env, sensitiveData: rp.sensitiveData, openIncidents: 0, recentRejections: 0,
   });
   const hash = mergeSubjectHash(subject);
   const key = requestKey(subject);
@@ -111,7 +133,7 @@ export async function requestSignoff(
   if (existing && existing.tokenId === null && now < existing.expiresAt && existing.tier >= tier) {
     return { ok: true as const, status: 'pending' as const, tier: existing.tier, reasons: existing.reasons,
       mustSign: mustSign(existing), signedSoFar: existing.prior.length,
-      message: `Oppu: tier ${existing.tier}. Waiting for ${whoText(existing)} to call sign.` };
+      message: `Oppu: tier ${existing.tier}. Waiting for ${whoText(existing)} to sign on the Oppu sign-off page in Jira.` };
   }
 
   const rec: SignoffRecord = {
@@ -129,7 +151,7 @@ export async function requestSignoff(
   }
   await store.set(key, rec);
   return { ok: true as const, status: 'pending' as const, tier, reasons, mustSign: mustSign(rec), signedSoFar: 0,
-    message: `Oppu: tier ${tier}. Waiting for ${whoText(rec)} to call sign.` };
+    message: `Oppu: tier ${tier}. Waiting for ${whoText(rec)} to sign on the Oppu sign-off page in Jira.` };
 }
 
 export async function sign(
@@ -163,6 +185,25 @@ export async function sign(
     message: 'Oppu: signed. Valid once, for this commit, repository and PR, until it expires.' };
 }
 
+// What the Jira sign-off page shows `accountId`: open, unexpired requests this human may sign now.
+export interface SignableRequest {
+  commit: string; repository: string; pullRequestId: number; agentName: string;
+  tier: Tier; reasons: string[]; signedSoFar: number; expiresAt: number;
+}
+export async function listSignable(accountId: string, store: KeyValueStore, now: number): Promise<SignableRequest[]> {
+  if (!accountId) return [];
+  const all = await store.list<SignoffRecord>('req:');
+  return all.map(e => e.value)
+    .filter(r => r && r.tokenId === null && now < r.expiresAt
+      && decideSignature({ tier: r.tier, accountableId: r.accountableId, directorId: r.directorId, prior: r.prior },
+        { accountId, isAgent: false }).ok)
+    .map(r => ({
+      commit: r.subject.headCommit, repository: r.subject.repository, pullRequestId: r.subject.pullRequestId,
+      agentName: r.agentName, tier: r.tier, reasons: r.reasons, signedSoFar: r.prior.length, expiresAt: r.expiresAt,
+    }))
+    .sort((a, b) => a.expiresAt - b.expiresAt);
+}
+
 // Demo seeding: registers a passport for `agent`, owned and connected by the caller, and
 // optionally sets the merge tier. Only works while the Forge variable OPPU_DEMO_SEED is "on".
 export async function seedDemo(
@@ -181,5 +222,6 @@ export async function seedDemo(
     const policy = (await store.get<Policy>(POLICY_KEY)) ?? DEFAULT_POLICY;
     await store.set(POLICY_KEY, { ...policy, baseTier: { ...policy.baseTier, build: mt as Tier } });
   }
-  return { ok: true as const, message: `Oppu: passport registered for ${agent}.` };
+  await store.set(repoPolicyKey(DEMO_REPOSITORY), DEFAULT_REPO_POLICY);
+  return { ok: true as const, message: `Oppu: passport registered for ${agent}; ${DEMO_REPOSITORY} policy is dev, not sensitive.` };
 }

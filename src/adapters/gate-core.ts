@@ -2,13 +2,9 @@
 // Every failure path answers pass:false: the merge waits unless a live signature exists.
 //
 // Pre-merge checks (trigger on-code-pushed, or none) only read. The on-merge check uses the
-// signature up: it marks the token used and saves it before answering pass:true. If the save
-// fails, the merge waits.
-//
-// Race (accepted for the hackathon): load-then-save is not one atomic KVS operation. Two on-merge
-// checks for the same PR arriving within the same few milliseconds could both read the token as
-// live. Bitbucket runs one merge per PR, and the subject is bound to one PR, so the window is a
-// double-click on the same merge, not a replay elsewhere.
+// signature up with one atomic compare-and-set (SignatureStore.consume): the token is marked used
+// only if nobody marked it first. Two on-merge checks that both read the token as live cannot both
+// pass: the loser's consume returns false and its merge waits. Any store error also means wait.
 import { mergeSubjectHash, type MergeSubject } from '../core/hash';
 import { mergeDecision } from '../core/gate';
 import { consumeToken } from '../core/token';
@@ -16,7 +12,9 @@ import type { TokenRecord } from '../core/types';
 
 export interface SignatureStore {
   load(key: string): Promise<TokenRecord[]>;
-  save(key: string, records: TokenRecord[]): Promise<void>;
+  // Atomically: mark token `tokenId` used, only if it is still unused, and write `records` under
+  // `key`. Resolves false if another call used it first. Throws on any other store failure.
+  consume(key: string, records: TokenRecord[], tokenId: string, usedAt: number): Promise<boolean>;
 }
 
 export interface GateRequest extends MergeSubject { trigger: string | null }
@@ -64,10 +62,12 @@ export async function decide(body: string | undefined, store: SignatureStore, no
 
   const used = consumeToken(tokens.find(t => t.id === d.tokenId)!, mergeSubjectHash(req), now);
   if (!used.ok) return { pass: false, reason: `Oppu: signature ${used.reason}, so the merge waits` };
+  let won: boolean;
   try {
-    await store.save(key, tokens.map(t => (t.id === used.token.id ? used.token : t)));
+    won = await store.consume(key, tokens.map(t => (t.id === used.token.id ? used.token : t)), used.token.id, now);
   } catch {
     return { pass: false, reason: 'Oppu: could not record the signature as used, so the merge waits' };
   }
+  if (!won) return { pass: false, reason: 'Oppu: signature already used by another merge, so the merge waits' };
   return { pass: true, reason: 'signed' };
 }

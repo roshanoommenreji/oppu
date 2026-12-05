@@ -10,11 +10,16 @@ const SUBJ = { headCommit: HEAD, repository: 'ws/repo', pullRequestId: 7 };
 const KEY = signatureKey(SUBJ);
 const now = 5_000;
 
+// In-memory store. `used` stands in for the KVS token entity: consume is a compare-and-set on it.
 function store(records: Record<string, TokenRecord[]>): SignatureStore & { data: Record<string, TokenRecord[]> } {
+  const used = new Set<string>();
   return {
     data: records,
-    load: async key => records[key] ?? [],
-    save: async (key, v) => { records[key] = v; },
+    load: async key => structuredClone(records[key] ?? []),
+    consume: async (key, v, tokenId) => {
+      if (used.has(tokenId)) return false;
+      used.add(tokenId); records[key] = v; return true;
+    },
   };
 }
 const body = (o: Record<string, unknown> = {}) =>
@@ -68,7 +73,20 @@ describe('gate adapter decide', () => {
     expect(again.pass).toBe(false);
   });
   it('on-merge fails closed when the consume cannot be saved', async () => {
-    const s: SignatureStore = { load: async () => [tok()], save: async () => { throw new Error('boom'); } };
+    const s: SignatureStore = { load: async () => [tok()], consume: async () => { throw new Error('boom'); } };
+    const r = await decide(body({ trigger: 'on-merge' }), s, now);
+    expect(r.pass).toBe(false);
+  });
+  it('on-merge race: two merges that both read the token live, only one passes', async () => {
+    const s = store({ [KEY]: [tok()] });
+    const [a, b] = await Promise.all([
+      decide(body({ trigger: 'on-merge' }), s, now), decide(body({ trigger: 'on-merge' }), s, now),
+    ]);
+    expect([a.pass, b.pass].sort()).toEqual([false, true]);
+    expect([a, b].find(r => !r.pass)!.reason).toMatch(/already used/);
+  });
+  it('on-merge fails closed when the atomic consume loses', async () => {
+    const s: SignatureStore = { load: async () => [tok()], consume: async () => false };
     const r = await decide(body({ trigger: 'on-merge' }), s, now);
     expect(r.pass).toBe(false);
   });
@@ -85,11 +103,11 @@ describe('gate adapter decide', () => {
     expect(r.reason).toMatch(/bad request/);
   });
   it('storage error -> pass:false', async () => {
-    const r = await decide(body(), { load: async () => { throw new Error('boom'); }, save: async () => {} }, now);
+    const r = await decide(body(), { load: async () => { throw new Error('boom'); }, consume: async () => true }, now);
     expect(r).toEqual({ pass: false, reason: 'Oppu: signature store unavailable, so the merge waits' });
   });
   it('malformed stored record -> pass:false', async () => {
-    const r = await decide(body(), { load: async () => [{ nope: 1 }] as unknown as TokenRecord[], save: async () => {} }, now);
+    const r = await decide(body(), { load: async () => [{ nope: 1 }] as unknown as TokenRecord[], consume: async () => true }, now);
     expect(r.pass).toBe(false);
   });
 });

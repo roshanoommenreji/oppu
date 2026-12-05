@@ -1,4 +1,4 @@
-# Oppu: the sign-off layer for AI-driven development. MCP tools and the merge gate web trigger.
+# Oppu: the sign-off layer for AI-driven development. MCP tools, the Jira sign-off page and the merge gate web trigger.
 permissions:
   scopes:
     - storage:app
@@ -9,8 +9,14 @@ modules:
       tools:
         - oppu-hello
         - oppu-request-signoff
-        - oppu-sign
         - oppu-seed-demo
+  jira:globalPage:
+    - key: oppu-signoff-page
+      resource: signoff-page
+      resolver:
+        function: sign-page
+      render: native
+      title: Oppu sign-off
   action:
     - key: oppu-hello
       name: Hello
@@ -30,8 +36,9 @@ modules:
       function: request-signoff
       actionVerb: CREATE
       description: >
-        Agent asks to merge one exact commit, repository and PR. Checks the passport, computes
-        the risk tier, says who must sign and why. Tier 0 is signed by rule at once.
+        Agent asks to merge one exact commit, repo and PR. Checks the passport, sets the tier from
+        repository policy, says who must sign. Tier 0 signs by rule. Humans sign on the Oppu
+        sign-off page in Jira.
       inputs:
         commit:
           title: Commit
@@ -53,46 +60,14 @@ modules:
           type: string
           required: true
           description: The agent's registered name, for example claude-code.
-        env:
-          title: Environment
-          type: string
-          required: false
-          description: dev, staging or prod. Defaults to dev.
-        sensitiveData:
-          title: Sensitive data
-          type: boolean
-          required: false
-          description: True if the change touches sensitive data. Raises the tier.
-    - key: oppu-sign
-      name: Sign
-      function: sign
-      actionVerb: CREATE
-      description: >
-        A human signs a pending sign-off for one exact commit, repository and pull request.
-        The signer is the signed-in Atlassian user. An agent must never call this on its own.
-      inputs:
-        commit:
-          title: Commit
-          type: string
-          required: true
-          description: The full 40-character head commit hash of the pull request.
-        repository:
-          title: Repository
-          type: string
-          required: true
-          description: The Bitbucket repository full name, workspace/repo.
-        pullRequestId:
-          title: Pull request ID
-          type: number
-          required: true
-          description: The pull request number.
     - key: oppu-seed-demo
       name: Seed demo passport
       function: seed-demo
       actionVerb: CREATE
       description: >
         Demo setup only, off unless the app variable OPPU_DEMO_SEED is on. Registers an agent
-        passport owned by the signed-in user and optionally sets the merge tier (0, 1 or 2).
+        passport owned by the signed-in user, sets the oppu-demo/oppu-demo repository policy to
+        dev and not sensitive, and optionally sets the merge tier (0, 1 or 2).
       inputs:
         agent:
           title: Agent
@@ -116,11 +91,24 @@ modules:
       handler: adapters/gate.gate
     - key: request-signoff
       handler: adapters/signoff.requestSignoffTool
-    - key: sign
-      handler: adapters/signoff.signTool
+    - key: sign-page
+      handler: adapters/sign-page.handler
     - key: seed-demo
       handler: adapters/signoff.seedDemoTool
+resources:
+  - key: signoff-page
+    path: src/frontend/index.tsx
 app:
+  storage:
+    entities:
+      - name: oppu-token
+        attributes:
+          subjectHash:
+            type: string
+          usedAt:
+            type: integer
+        indexes:
+          - subjectHash
   runtime:
     name: nodejs24.x
     memoryMB: 256

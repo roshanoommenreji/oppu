@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
-  requestSignoff, sign, seedDemo, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
-  type KeyValueStore,
+  requestSignoff, sign, seedDemo, listSignable, DEFAULT_POLICY, PASSPORTS_KEY, POLICY_KEY, requestKey,
+  repoPolicyKey, DEMO_REPOSITORY, type KeyValueStore,
 } from '../src/adapters/signoff-core';
 import { decide, signatureKey } from '../src/adapters/gate-core';
 import type { Passport, Policy, TokenRecord } from '../src/core/types';
@@ -16,12 +16,16 @@ const FDE = 'acct-fde';
 const LEAD = 'acct-lead';
 const OWNER = 'acct-owner';
 
-function mem(seed: Record<string, unknown> = {}): KeyValueStore & { data: Record<string, unknown> } {
+function mem(seed: Record<string, unknown> = {}): KeyValueStore & { data: Record<string, unknown>; opened: string[] } {
   const data: Record<string, unknown> = { ...seed };
+  const opened: string[] = [];
   return {
-    data,
-    get: async <T>(k: string) => data[k] as T | undefined,
+    data, opened,
+    get: async <T>(k: string) => structuredClone(data[k]) as T | undefined,
     set: async (k: string, v: unknown) => { data[k] = structuredClone(v); },
+    list: async <T>(prefix: string) =>
+      Object.keys(data).filter(k => k.startsWith(prefix)).map(k => ({ key: k, value: structuredClone(data[k]) as T })),
+    openToken: async (id: string) => { opened.push(id); },
   };
 }
 const passport = (o: Partial<Passport> = {}): Passport =>
@@ -32,10 +36,16 @@ const ask = (s: KeyValueStore, o: Record<string, unknown> = {}, caller: string |
   requestSignoff({ ...SUBJ, agent: 'claude-code', ...o }, caller, s, now);
 const human = (id: string) => ({ accountId: id, isAgent: false });
 const gateBody = (trigger = 'on-code-pushed') => JSON.stringify({ ...GATE_SUBJ, trigger });
-const gateStore = (s: KeyValueStore & { data: Record<string, unknown> }) => ({
-  load: async (k: string) => (s.data[k] as TokenRecord[] | undefined) ?? [],
-  save: async (k: string, v: TokenRecord[]) => { s.data[k] = v; },
-});
+const gateStore = (s: KeyValueStore & { data: Record<string, unknown>; opened: string[] }) => {
+  const used = new Set<string>();
+  return {
+    load: async (k: string) => structuredClone((s.data[k] as TokenRecord[] | undefined) ?? []),
+    consume: async (k: string, v: TokenRecord[], id: string) => {
+      if (!s.opened.includes(id) || used.has(id)) return false;
+      used.add(id); s.data[k] = v; return true;
+    },
+  };
+};
 
 describe('request-signoff', () => {
   it('refuses an unregistered agent', async () => {
@@ -68,9 +78,29 @@ describe('request-signoff', () => {
     expect(r).toMatchObject({ ok: true, status: 'pending', tier: 1, mustSign: { accountable: FDE, secondHuman: false } });
     expect((await decide(gateBody(), gateStore(s), now + 1)).pass).toBe(false);
   });
-  it('sensitive data raises a merge to tier 2', async () => {
-    const r = await ask(world(1), { sensitiveData: true });
+  it('sensitive data in the repository policy raises a merge to tier 2', async () => {
+    const s = world(1); s.data[repoPolicyKey('ws/repo')] = { env: 'dev', sensitiveData: true };
+    const r = await ask(s);
     expect(r).toMatchObject({ ok: true, tier: 2, mustSign: { accountable: FDE, secondHuman: true, notDirector: FDE } });
+  });
+  it('prod in the repository policy raises the tier', async () => {
+    const s = world(1); s.data[repoPolicyKey('WS/Repo')] = { env: 'prod', sensitiveData: false };
+    expect(await ask(s)).toMatchObject({ ok: true, tier: 2 });
+  });
+  it('without a repository policy the repo is dev and not sensitive', async () => {
+    expect(await ask(world(1))).toMatchObject({ ok: true, tier: 1 });
+  });
+  it.each([
+    ['env', { env: 'dev' }], ['sensitiveData', { sensitiveData: false }], ['both', { env: 'prod', sensitiveData: true }],
+  ])('refuses an agent that sends risk inputs (%s)', async (_n, extra) => {
+    const s = world(1);
+    expect(await ask(s, extra)).toMatchObject({ ok: false, reason: 'policy-owned' });
+    expect(s.data[requestKey(GATE_SUBJ)]).toBeUndefined();
+  });
+  it('a tier 0 token is opened for the atomic consume', async () => {
+    const s = world(0); await ask(s);
+    const toks = s.data[signatureKey(GATE_SUBJ)] as TokenRecord[];
+    expect(s.opened).toEqual([toks[0].id]);
   });
 });
 
@@ -139,6 +169,37 @@ describe('sign', () => {
   });
 });
 
+describe('listSignable (the Jira sign-off page)', () => {
+  it('shows a tier 1 request only to the accountable human', async () => {
+    const s = world(1); await ask(s);
+    const mine = await listSignable(FDE, s, now);
+    expect(mine).toHaveLength(1);
+    expect(mine[0]).toMatchObject({ repository: 'ws/repo', pullRequestId: 3, commit: HEAD, tier: 1, agentName: 'claude-code' });
+    expect(await listSignable(LEAD, s, now)).toEqual([]);
+  });
+  it('tier 2: hides the request from the director once the owner signed, shows it to a second human', async () => {
+    const s = world(2, passport({ ownerId: OWNER })); await ask(s);
+    await sign(SUBJ, human(OWNER), s, now);
+    expect(await listSignable(OWNER, s, now)).toEqual([]);
+    expect(await listSignable(FDE, s, now)).toEqual([]);
+    expect(await listSignable(LEAD, s, now)).toHaveLength(1);
+  });
+  it('hides completed and expired requests', async () => {
+    const s = world(1); await ask(s);
+    expect(await listSignable(FDE, s, now + 2 * DAY)).toEqual([]);
+    await sign(SUBJ, human(FDE), s, now);
+    expect(await listSignable(FDE, s, now)).toEqual([]);
+  });
+  it('needs an identity', async () => {
+    const s = world(1); await ask(s);
+    expect(await listSignable('', s, now)).toEqual([]);
+  });
+  it('signing opens the token for the atomic consume', async () => {
+    const s = world(1); await ask(s); await sign(SUBJ, human(FDE), s, now);
+    expect(s.opened).toHaveLength(1);
+  });
+});
+
 describe('seedDemo', () => {
   it('is off unless enabled', async () => {
     expect(await seedDemo({ agent: 'claude-code' }, FDE, mem(), now, false)).toMatchObject({ ok: false, reason: 'disabled' });
@@ -147,6 +208,12 @@ describe('seedDemo', () => {
     const s = mem();
     expect(await seedDemo({ agent: 'claude-code', mergeTier: 0 }, FDE, s, now, true)).toMatchObject({ ok: true });
     expect(await ask(s)).toMatchObject({ ok: true, tier: 0 });
+  });
+  it('sets a dev, non-sensitive repository policy for the demo repository', async () => {
+    const s = mem();
+    await seedDemo({ agent: 'claude-code' }, FDE, s, now, true);
+    expect(s.data[repoPolicyKey(DEMO_REPOSITORY)]).toEqual({ env: 'dev', sensitiveData: false });
+    expect(DEMO_REPOSITORY).toBe('oppu-demo/oppu-demo');
   });
   it('needs a caller', async () => {
     expect(await seedDemo({ agent: 'x' }, null, mem(), now, true)).toMatchObject({ ok: false, reason: 'no-identity' });

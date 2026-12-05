@@ -1,0 +1,67 @@
+// Oppu sign-off page (Jira global page, UI Kit). A human sees the merges they may sign and signs
+// one with a button. The resolver takes the signer from the platform context, not from this page.
+import React, { useEffect, useState } from 'react';
+import ForgeReconciler, { Button, Heading, SectionMessage, Stack, Text, Code } from '@forge/react';
+import { invoke } from '@forge/bridge';
+
+interface Pending {
+  commit: string; repository: string; pullRequestId: number; agentName: string;
+  tier: number; reasons: string[]; signedSoFar: number; expiresAt: number;
+}
+interface SignResult { ok: boolean; message: string }
+
+const App = () => {
+  const [items, setItems] = useState<Pending[] | null>(null);
+  const [note, setNote] = useState<SignResult | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const load = () => invoke<Pending[]>('listPending').then(r => setItems(r as Pending[])).catch(() => setItems([]));
+  useEffect(() => { void load(); }, []);
+
+  const signOne = async (p: Pending) => {
+    const id = `${p.repository}#${p.pullRequestId}`;
+    setBusy(id);
+    try {
+      const r = await invoke<SignResult>('sign', {
+        commit: p.commit, repository: p.repository, pullRequestId: p.pullRequestId,
+      });
+      setNote(r as SignResult);
+    } catch {
+      setNote({ ok: false, message: 'Oppu: could not reach the app, nothing was signed.' });
+    }
+    setBusy(null);
+    await load();
+  };
+
+  return (
+    <Stack space="space.200">
+      <Text>Merges waiting for your signature. Each signature is valid once, for one exact commit, repository and pull request.</Text>
+      {note && (
+        <SectionMessage appearance={note.ok ? 'success' : 'error'}>
+          <Text>{note.message}</Text>
+        </SectionMessage>
+      )}
+      {items === null && <Text>Loading…</Text>}
+      {items !== null && items.length === 0 && <Text>Nothing is waiting for your signature.</Text>}
+      {(items ?? []).map(p => {
+        const id = `${p.repository}#${p.pullRequestId}`;
+        return (
+          <Stack key={`${id}@${p.commit}`} space="space.050">
+            <Heading size="small">{`${p.repository} PR #${p.pullRequestId} (tier ${p.tier})`}</Heading>
+            <Text>Commit <Code>{p.commit}</Code></Text>
+            <Text>{`Agent ${p.agentName}. ${p.reasons.join('; ')}. Signatures so far: ${p.signedSoFar}.`}</Text>
+            <Button appearance="primary" isDisabled={busy !== null} onClick={() => void signOne(p)}>
+              {busy === id ? 'Signing…' : 'Sign'}
+            </Button>
+          </Stack>
+        );
+      })}
+    </Stack>
+  );
+};
+
+ForgeReconciler.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);
