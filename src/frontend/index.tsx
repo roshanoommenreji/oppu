@@ -16,6 +16,8 @@ const TIERS = [0, 1, 2].map(t => ({ label: `Tier ${t}`, value: String(t) }));
 
 // Shown only to Jira site admins. The resolver re-checks admin on every call; this is cosmetics.
 const DemoSetup = () => {
+  const [gate, setGate] = useState<string | null>(null);
+  useEffect(() => { void invoke<string | null>('gateAddress').then(r => setGate(typeof r === 'string' ? r : null)).catch(() => setGate(null)); }, []);
   const [agent, setAgent] = useState('claude-code');
   const [repository, setRepository] = useState('oppu-demo/oppu-demo');
   const [tier, setTier] = useState('1');
@@ -34,6 +36,13 @@ const DemoSetup = () => {
     <Stack space="space.100">
       <Heading size="small">Demo setup (Jira admins)</Heading>
       <Text>Registers a passport for the agent, owned and directed by you, and sets the repository to dev, not sensitive.</Text>
+      {gate && (
+        <Stack space="space.050">
+          <Label labelFor="oppu-gate-address">Gate address for Bitbucket</Label>
+          <Textfield id="oppu-gate-address" value={gate} isReadOnly />
+          <Text>Copy this and paste it in Bitbucket: workspace settings → Oppu → Gate address → Save.</Text>
+        </Stack>
+      )}
       <Label labelFor="oppu-agent">Agent name</Label>
       <Textfield id="oppu-agent" value={agent} onChange={e => setAgent(e.target.value)} />
       <Label labelFor="oppu-repo">Repository (workspace/repo)</Label>

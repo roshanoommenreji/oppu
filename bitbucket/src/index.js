@@ -1,12 +1,17 @@
 // Oppu's Bitbucket merge check. It asks the Jira-side Oppu app, through its web trigger,
 // whether this pull request may merge. The gate lives outside the agent: an agent that never
 // called Oppu still can't merge, because this check runs on every push and merge attempt.
-// The web trigger URL comes from the Forge variable OPPU_GATE_URL, so no address is committed.
+// The web trigger URL is the address a workspace admin pasted in Oppu settings (app storage),
+// else the Forge variable OPPU_GATE_URL, so no address is committed. Neither: fail closed.
 //
 // The mergeCheck payload carries only uuids and the PR id, so the exact head commit (full
 // 40-char hash) and the repository full name are read from the Bitbucket REST API as the app.
 // Any gap or error means no merge: fail closed.
 import api, { route } from '@forge/api';
+import { kvs } from '@forge/kvs';
+import { chooseGateUrl, NOT_SET } from './gate-url.js';
+
+export const GATE_URL_KEY = 'gateUrl';
 
 const wait = (message) => ({ success: false, message: `Oppu: ${message}` });
 
@@ -17,8 +22,10 @@ async function getJson(path) {
 }
 
 export const run = async (event) => {
-  const url = process.env.OPPU_GATE_URL;
-  if (!url) return wait('gate URL not configured');
+  let stored;
+  try { stored = await kvs.get(GATE_URL_KEY); } catch { stored = undefined; }
+  const url = chooseGateUrl(stored, process.env.OPPU_GATE_URL);
+  if (!url) return { success: false, message: NOT_SET };
   const ws = event?.workspace?.uuid;
   const repo = event?.repository?.uuid;
   const prId = event?.pullrequest?.id;

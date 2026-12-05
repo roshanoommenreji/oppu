@@ -19,6 +19,9 @@ check lets only that signed commit through, once.
    to every repository on the site, not only this one.
 5. **Bitbucket:** install `oppu-bitbucket`, enable custom merge checks for the workspace, and add
    **Oppu signature** to your repository for all branches.
+   Then connect it to your Jira: in Jira, Apps → **Oppu sign-off** → Demo setup → copy **Gate
+   address for Bitbucket**. In Bitbucket, workspace settings → Forge apps → **Oppu** → paste it
+   under **Gate address** → **Save**. Until then the check fails closed: "gate address not set".
 6. **Use it:**
    - Open a PR. The check fails: unsigned.
    - Have your agent call `oppu-request-signoff` with the PR's full head commit, the repository

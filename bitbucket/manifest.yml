@@ -3,10 +3,14 @@
 permissions:
   scopes:
     - read:pullrequest:bitbucket
+    - storage:app
   external:
     fetch:
       backend:
+        # Forge web trigger hosts (see src/gate-url.js): development, production v1 and v2.
         - address: "*.atlassian-dev.net"
+        - address: "*.atlassian.net"
+        - address: "*.atlassian.app"
 modules:
   bitbucket:mergeCheck:
     - key: oppu-signed
@@ -16,9 +20,21 @@ modules:
       triggers:
         - on-code-pushed
         - on-merge
+  bitbucket:workspaceSettingsMenuPage:
+    - key: oppu-settings
+      resource: settings-page
+      resolver:
+        function: settings
+      render: native
+      title: Oppu
   function:
     - key: main
       handler: index.run
+    - key: settings
+      handler: settings.handler
+resources:
+  - key: settings-page
+    path: src/frontend/settings.jsx
 app:
   runtime:
     name: nodejs24.x

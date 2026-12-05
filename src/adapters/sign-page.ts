@@ -2,7 +2,7 @@
 // viewing the page: req.context.accountId, set by the platform. Nothing in the payload names the
 // signer. The tier, passport, two-person and not-the-director rules are signoff-core's.
 import Resolver from '@forge/resolver';
-import api, { route } from '@forge/api';
+import api, { route, webTrigger } from '@forge/api';
 import { adminSetupDemo, listSignable, sign } from './signoff-core';
 import { keyValueStore as store } from './kvs-store';
 
@@ -38,6 +38,15 @@ async function isJiraAdmin(): Promise<boolean> {
 }
 
 resolver.define('isAdmin', async () => isJiraAdmin());
+
+// This installation's gate web trigger URL, for the Bitbucket app's settings. Admins only: the
+// URL is unauthenticated by design (the gate checks signatures), but there is no reason to hand it
+// to every Jira user. Null for anyone else or on any failure.
+resolver.define('gateAddress', async ({ context }) => {
+  const id = typeof context?.accountId === 'string' ? context.accountId : '';
+  if (!id || !(await isJiraAdmin())) return null;
+  try { return await webTrigger.getUrl('oppu-gate'); } catch { return null; }
+});
 
 resolver.define('setupDemo', async ({ payload, context }) => {
   const id = typeof context?.accountId === 'string' ? context.accountId : '';
