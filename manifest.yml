@@ -1,0 +1,30 @@
+# Oppu: the sign-off layer for AI-driven development. Spike (G-spike): one MCP tool, `hello`.
+modules:
+  rovo:mcp:
+    - key: oppu-mcp
+      name: Oppu
+      tools:
+        - oppu-hello
+  action:
+    - key: oppu-hello
+      name: Hello
+      function: hello
+      actionVerb: GET
+      description: >
+        Spike tool. Returns the Atlassian account ID of the user who called it, to prove an
+        external MCP client reaches Oppu as a real person.
+      inputs:
+        note:
+          title: Note
+          type: string
+          required: false
+          description: Optional text. It is ignored.
+  function:
+    - key: hello
+      handler: spike.hello
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/e985c068-df03-4700-b5c8-6703af93ea0f
