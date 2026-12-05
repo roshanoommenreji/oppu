@@ -1,22 +1,57 @@
-// Oppu's Bitbucket merge check (spike). It asks the Jira-side Oppu app, through its web trigger,
+// Oppu's Bitbucket merge check. It asks the Jira-side Oppu app, through its web trigger,
 // whether this pull request may merge. The gate lives outside the agent: an agent that never
 // called Oppu still can't merge, because this check runs on every push and merge attempt.
 // The web trigger URL comes from the Forge variable OPPU_GATE_URL, so no address is committed.
+//
+// The mergeCheck payload carries only uuids and the PR id, so the exact head commit (full
+// 40-char hash) and the repository full name are read from the Bitbucket REST API as the app.
+// Any gap or error means no merge: fail closed.
+import api, { route } from '@forge/api';
+
+const wait = (message) => ({ success: false, message: `Oppu: ${message}` });
+
+async function getJson(path) {
+  const res = await api.asApp().requestBitbucket(path);
+  if (!res.ok) throw new Error(`bitbucket ${res.status}`);
+  return res.json();
+}
+
 export const run = async (event) => {
   const url = process.env.OPPU_GATE_URL;
-  if (!url) return { success: false, message: 'Oppu: gate URL not configured' };
+  if (!url) return wait('gate URL not configured');
+  const ws = event?.workspace?.uuid;
+  const repo = event?.repository?.uuid;
+  const prId = event?.pullrequest?.id;
+  if (!ws || !repo || !Number.isInteger(prId)) return wait('incomplete merge check event, so the merge waits');
+
+  let headCommit, repository;
+  try {
+    const pr = await getJson(route`/2.0/repositories/${ws}/${repo}/pullrequests/${prId}`);
+    repository = pr?.destination?.repository?.full_name;
+    const shortHead = pr?.source?.commit?.hash;
+    // The PR object gives a short hash; the PR's commit list (newest first) gives the full one.
+    const commits = await getJson(route`/2.0/repositories/${ws}/${repo}/pullrequests/${prId}/commits?pagelen=1`);
+    headCommit = commits?.values?.[0]?.hash;
+    if (typeof headCommit !== 'string' || typeof shortHead !== 'string' || !headCommit.startsWith(shortHead)) {
+      return wait('could not pin the head commit, so the merge waits');
+    }
+    if (typeof repository !== 'string') return wait('could not read the repository, so the merge waits');
+  } catch {
+    return wait('could not read the pull request, so the merge waits');
+  }
+
   try {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ pullRequestId: event?.pullrequest?.id ?? null }),
+      body: JSON.stringify({ headCommit, repository, pullRequestId: prId }),
     });
     const answer = await res.json();
-    return answer.pass
+    return answer?.pass === true
       ? { success: true, message: 'Oppu: signed' }
-      : { success: false, message: `Oppu: ${answer.reason || 'not signed'}` };
+      : { success: false, message: answer?.reason ? String(answer.reason) : 'Oppu: not signed' };
   } catch {
     // No answer means no merge: fail closed.
-    return { success: false, message: 'Oppu: could not reach the gate, so the merge waits' };
+    return wait('could not reach the gate, so the merge waits');
   }
 };
