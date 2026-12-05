@@ -8,6 +8,9 @@ const kvsStore: SignatureStore = {
     const v = await kvs.get<TokenRecord[]>(key);
     return v ?? [];
   },
+  async save(key, records) {
+    await kvs.set(key, records);
+  },
 };
 
 export async function gate(request: { body?: string } | undefined) {

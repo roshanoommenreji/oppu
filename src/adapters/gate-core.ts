@@ -1,19 +1,30 @@
 // The gate's request handling, with storage behind an interface so it can be tested without Forge.
 // Every failure path answers pass:false: the merge waits unless a live signature exists.
-import { subjectHash } from '../core/hash';
+//
+// Pre-merge checks (trigger on-code-pushed, or none) only read. The on-merge check uses the
+// signature up: it marks the token used and saves it before answering pass:true. If the save
+// fails, the merge waits.
+//
+// Race (accepted for the hackathon): load-then-save is not one atomic KVS operation. Two on-merge
+// checks for the same PR arriving within the same few milliseconds could both read the token as
+// live. Bitbucket runs one merge per PR, and the subject is bound to one PR, so the window is a
+// double-click on the same merge, not a replay elsewhere.
+import { mergeSubjectHash, type MergeSubject } from '../core/hash';
 import { mergeDecision } from '../core/gate';
+import { consumeToken } from '../core/token';
 import type { TokenRecord } from '../core/types';
 
 export interface SignatureStore {
   load(key: string): Promise<TokenRecord[]>;
+  save(key: string, records: TokenRecord[]): Promise<void>;
 }
 
-export interface GateRequest { headCommit: string; repository: string; pullRequestId: number }
+export interface GateRequest extends MergeSubject { trigger: string | null }
 export interface GateAnswer { pass: boolean; reason: string }
 
-// One storage key per signed commit: `sig:<sha256 of the commit subject>`.
-export function signatureKey(headCommit: string): string {
-  return `sig:${subjectHash('commit', headCommit)}`;
+// One storage key per signed subject: `sig:<sha256 of commit + repository + PR>`.
+export function signatureKey(s: MergeSubject): string {
+  return `sig:${mergeSubjectHash(s)}`;
 }
 
 export function parseRequest(body: string | undefined): GateRequest | null {
@@ -22,14 +33,14 @@ export function parseRequest(body: string | undefined): GateRequest | null {
   try { v = JSON.parse(body); } catch { return null; }
   if (typeof v !== 'object' || v === null) return null;
   const o = v as Record<string, unknown>;
-  const { headCommit, repository, pullRequestId } = o;
+  const { headCommit, repository, pullRequestId, trigger } = o;
   if (typeof headCommit !== 'string' || !/^[0-9a-f]{40}$/i.test(headCommit.trim())) return null;
   if (typeof repository !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(repository)) return null;
   if (typeof pullRequestId !== 'number' || !Number.isInteger(pullRequestId) || pullRequestId < 1) return null;
-  return { headCommit: headCommit.trim(), repository, pullRequestId };
+  return { headCommit: headCommit.trim(), repository, pullRequestId, trigger: typeof trigger === 'string' ? trigger : null };
 }
 
-function isTokenRecord(x: unknown): x is TokenRecord {
+export function isTokenRecord(x: unknown): x is TokenRecord {
   if (typeof x !== 'object' || x === null) return false;
   const t = x as Record<string, unknown>;
   return typeof t.id === 'string' && typeof t.subjectHash === 'string' && typeof t.expiresAt === 'number'
@@ -39,13 +50,24 @@ function isTokenRecord(x: unknown): x is TokenRecord {
 export async function decide(body: string | undefined, store: SignatureStore, now: number): Promise<GateAnswer> {
   const req = parseRequest(body);
   if (!req) return { pass: false, reason: 'Oppu: bad request to the gate, so the merge waits' };
+  const key = signatureKey(req);
   let tokens: TokenRecord[];
   try {
-    const raw: unknown = await store.load(signatureKey(req.headCommit));
+    const raw: unknown = await store.load(key);
     tokens = Array.isArray(raw) ? raw.filter(isTokenRecord) : [];
   } catch {
     return { pass: false, reason: 'Oppu: signature store unavailable, so the merge waits' };
   }
-  const d = mergeDecision({ headCommit: req.headCommit, tokens, now });
-  return d.pass ? { pass: true, reason: 'signed' } : { pass: false, reason: d.message };
+  const d = mergeDecision({ ...req, tokens, now });
+  if (!d.pass) return { pass: false, reason: d.message };
+  if (req.trigger !== 'on-merge') return { pass: true, reason: 'signed' };
+
+  const used = consumeToken(tokens.find(t => t.id === d.tokenId)!, mergeSubjectHash(req), now);
+  if (!used.ok) return { pass: false, reason: `Oppu: signature ${used.reason}, so the merge waits` };
+  try {
+    await store.save(key, tokens.map(t => (t.id === used.token.id ? used.token : t)));
+  } catch {
+    return { pass: false, reason: 'Oppu: could not record the signature as used, so the merge waits' };
+  }
+  return { pass: true, reason: 'signed' };
 }

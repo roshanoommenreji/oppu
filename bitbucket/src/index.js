@@ -44,7 +44,9 @@ export const run = async (event) => {
     const res = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ headCommit, repository, pullRequestId: prId }),
+      // trigger tells the gate whether this is the real merge (on-merge: the signature is used up)
+      // or a pre-merge check (on-code-pushed: read only).
+      body: JSON.stringify({ headCommit, repository, pullRequestId: prId, trigger: event?.trigger ?? null }),
     });
     const answer = await res.json();
     return answer?.pass === true
