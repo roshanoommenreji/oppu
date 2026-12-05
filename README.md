@@ -12,7 +12,7 @@ check lets only that signed commit through, once.
 3. **Connect an MCP client.** For example, in Claude Code:
    `claude mcp add --transport http oppu https://mcp.atlassian.com/forge/<appId>`, then `/mcp` →
    authenticate.
-4. **Set up the demo (as a Jira site admin):** in Jira, go to Apps → **Oppu sign-off**. Under
+4. **Set up the demo (as a Jira site admin):** in Jira, go to Apps → **Oppu sign-off**. The first time, click **Allow access** and approve. Under
    **Demo setup (Jira admins)**, keep agent `claude-code`, enter your Bitbucket repository as
    `workspace/repo`, pick merge tier 1, and click **Set up demo**. This registers the agent's
    passport to you and sets that repository to dev, not sensitive. The merge tier you pick applies
