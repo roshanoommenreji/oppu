@@ -26,10 +26,13 @@ resolver.define('sign', async ({ payload, context }) => {
 async function isJiraAdmin(): Promise<boolean> {
   try {
     const r = await api.asUser().requestJira(route`/rest/api/3/mypermissions?permissions=ADMINISTER`);
-    if (!r.ok) return false;
+    if (!r.ok) { console.error('oppu isAdmin: Jira answered', r.status); return false; }
     const body = (await r.json()) as { permissions?: { ADMINISTER?: { havePermission?: boolean } } };
     return body.permissions?.ADMINISTER?.havePermission === true;
-  } catch {
+  } catch (e) {
+    // Forge turns this error into the user's one-time "Allow access" prompt, so let it through.
+    if (/NEEDS_AUTHENTICATION_ERR/.test(`${(e as Error)?.name ?? ''} ${(e as Error)?.message ?? ''} ${(e as { code?: string })?.code ?? ''}`)) throw e;
+    console.error('oppu isAdmin failed:', e instanceof Error ? `${e.name}: ${e.message}` : String(e));
     return false;
   }
 }

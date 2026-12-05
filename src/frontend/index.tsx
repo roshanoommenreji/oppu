@@ -61,7 +61,8 @@ const App = () => {
 
   const load = () => invoke<Pending[]>('listPending').then(r => setItems(r as Pending[])).catch(() => setItems([]));
   useEffect(() => { void load(); }, []);
-  useEffect(() => { invoke<boolean>('isAdmin').then(r => setAdmin(r === true)).catch(() => setAdmin(false)); }, []);
+  // No catch: an uncaught NEEDS_AUTHENTICATION_ERR is what makes Forge show the one-time "Allow access" prompt.
+  useEffect(() => { void invoke<boolean>('isAdmin').then(r => setAdmin(r === true)); }, []);
 
   const signOne = async (p: Pending) => {
     const id = `${p.repository}#${p.pullRequestId}`;
